@@ -86,6 +86,11 @@
       "kind": "destination"
     },
     {
+      "type": "kafka",
+      "display_name": "Apache Kafka",
+      "kind": "destination"
+    },
+    {
       "type": "klaviyo",
       "display_name": "Klaviyo",
       "kind": "destination"
@@ -93,6 +98,11 @@
     {
       "type": "linear",
       "display_name": "Linear",
+      "kind": "destination"
+    },
+    {
+      "type": "meta_conversions",
+      "display_name": "Meta Conversions",
       "kind": "destination"
     },
     {
@@ -113,6 +123,11 @@
     {
       "type": "parquet",
       "display_name": "Parquet",
+      "kind": "destination"
+    },
+    {
+      "type": "pipedrive",
+      "display_name": "Pipedrive",
       "kind": "destination"
     },
     {
@@ -148,6 +163,11 @@
     {
       "type": "snowflake",
       "display_name": "Snowflake",
+      "kind": "destination"
+    },
+    {
+      "type": "sqs",
+      "display_name": "Amazon SQS",
       "kind": "destination"
     },
     {

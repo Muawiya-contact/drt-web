@@ -14,6 +14,24 @@ profile: default          # optional, default: "default" — maps to ~/.drt/prof
 history:                  # optional: sync execution history (#276)
   enabled: true           # default: true — set to false to disable history altogether
   retention_days: 30      # default: 30 — entries older than this are pruned on each append
+  max_entries: 500        # default: 500 — remote backends cap entries per sync; local ignores it
+state:                    # optional: persistence backend (#756, #920); see docs/guides/remote-state.md
+  backend: local          # default: local; gcs, s3, and warehouse are available
+  # backend: gcs required fields: bucket. optional: prefix.
+  # backend: s3 required fields: bucket. optional: prefix, region, aws_profile,
+  #   aws_access_key_id_env, aws_secret_access_key_env, aws_session_token_env,
+  #   endpoint_url (S3-compatible endpoints — MinIO, R2, etc.).
+  # backend: warehouse required fields: connection_profile (names a profiles.yml
+  #   entry — Postgres, Snowflake, Databricks, or BigQuery). See
+  #   docs/guides/warehouse-state.md.
+  # Every field above is rejected when backend is local; bucket is required
+  # for both gcs and s3, the six S3-only fields are rejected under gcs, and
+  # connection_profile is only valid under warehouse.
+  idempotency: false      # optional (#1099), warehouse + Postgres only; per-record ledger
+  audit_trail:            # optional (#1100), warehouse + Postgres only
+    enabled: false
+    retain_days: 30       # required and > 0 when enabled
+    fields: [customer_id] # required/non-empty when enabled; destination-facing, post-mask fields
 vars:                     # optional: project vars (#783) — reviewed, in-repo defaults
   lookback_days: 7        # referenced as {{ var('lookback_days') }}
   hubspot_pipeline: default
@@ -21,10 +39,16 @@ query_tagging:            # optional: cost-attribution query tagging (#768)
   enabled: true           # default: true — every query gets an SQL comment/label; false disables
   extra:                  # optional: merged into every tag payload
     team: growth
+on_run_start:             # CONFIG ACCEPTED/VALIDATED, BUT NOT EXECUTED YET (ADR 0022 PR 1)
+  - sql: "CALL begin_run('{{ run_id }}')"
+    timeout: 5m           # optional; positive per-statement duration, max 1h
+on_run_end:               # same strict, ordered, non-empty object-list shape
+  - sql: "CALL finish_run('{{ run_id }}', '{{ status }}')"
 ```
 
-History is stored under `.drt/history/<sync_name>.jsonl` (one file per sync, JSONL format).
-Inspect via `drt status --history` or the `drt_get_history` MCP tool.
+With the local backend, history is stored under `.drt/history/<sync_name>.jsonl` (one file per sync, JSONL format).
+Inspect via `drt status --history` or the `drt_get_history` MCP tool. `drt status --check` (or `drt_get_status(check=True)`) judges freshness against `alerts.on_stale` and exits 1 when a sync is stale.
+State backend selection is documented in `docs/guides/remote-state.md`; it is independent of `sync.watermark.storage`.
 
 ### Query tagging (#768)
 
@@ -135,6 +159,23 @@ api_users:
     start_param: updated_since  # request param that receives the last watermark value
 ```
 
+### Managed bookkeeping schema (#960)
+
+Postgres, Snowflake, Databricks, and BigQuery profiles accept
+`managed_schema: _drt` (the default). It names drt's own schema/dataset for
+snapshot-diff baselines and warehouse-backed state tables; it is not the
+default schema for `model:` queries. The location is inside the Postgres
+database, Snowflake database, Databricks catalog, or BigQuery project from the
+same profile. drt can create the schema/tables, or an administrator can
+pre-provision them and grant only the documented table-level permissions.
+
+```yaml
+warehouse_source:
+  type: snowflake             # also postgres | databricks | bigquery
+  # ... normal connection fields ...
+  managed_schema: _drt
+```
+
 ---
 
 ## `.drt/secrets.toml` (optional)
@@ -142,6 +183,12 @@ api_users:
 Local secret store for development. Gitignored by default.
 
 Resolution order: explicit YAML value > environment variable > secrets.toml
+> provider URI
+
+`secrets.toml` can be stored as `secrets.toml.enc` using age encryption. When
+the encrypted file exists, drt decrypts it in memory with `DRT_SECRETS_KEY` and
+gives it precedence over plaintext. See
+[`docs/guides/secrets-encryption.md`](../guides/secrets-encryption.md).
 
 ```toml
 [destinations.mysql]
@@ -157,6 +204,27 @@ SNOWFLAKE_PASSWORD = "dev-password"
 SNOWFLAKE_PRIVATE_KEY = """-----BEGIN PRIVATE KEY-----
 ..."""
 ```
+
+---
+
+## Secret provider URIs (#782)
+
+Any `*_env` field can be a `scheme://...` URI instead of a plain env var
+name — tried last in the resolution order above, once explicit/env/toml
+have all come back empty:
+
+```yaml
+password_env: "aws-sm://prod/drt/snowflake#password"
+```
+
+| Scheme | Extra | Example |
+|---|---|---|
+| `aws-sm://` | `drt-core[aws-secrets]` | `aws-sm://prod/drt/snowflake#password` |
+| `gcp-sm://` | `drt-core[gcp-secrets]` | `gcp-sm://projects/p/secrets/drt-sf/versions/latest#password` |
+| `vault://` | `drt-core[vault]` | `vault://secret/data/drt/snowflake#password` (`#key` required) |
+
+See [Secret Provider URIs](../guides/secret-provider-uris.md) for IAM/policy
+snippets, the caching behaviour, and `drt serve`-specific caveats.
 
 ---
 
@@ -177,6 +245,31 @@ Raises an error if the variable is not set. Supported since v0.6.1 for all strin
 
 ---
 
+## State-aware selection and run artifacts
+
+`state:modified` and `state:new` compare current sync files (and a referenced
+local model SQL file) with `syncs[].config_hash` in a schema-v3 manifest:
+
+```bash
+drt docs generate --format json --output ci-baseline
+drt run --select state:modified --state ci-baseline/manifest.json --dry-run --diff
+```
+
+The selectors also work with `drt build`, `drt test`, and `drt validate`.
+`--state` is required; a missing/unreadable baseline fails open by selecting
+all current syncs, while a readable schema-v1/v2 manifest fails with a request
+to regenerate it. Environment/profile/project-var value changes are not part
+of the per-sync file hash.
+
+Every `drt run` that resolves a sync list writes
+`target/drt/run_results.json`, independent of console `--output`. Use
+`--target-path <dir>` to relocate it. The artifact wraps the same per-sync
+result entries in `{schema_version, invocation, results}` and omits raw
+exception text; it is not written for a preflight failure before sync
+selection succeeds. `drt test` and `drt build` do not write this artifact.
+
+---
+
 ## `syncs/<name>.yml` — Full Schema
 
 ```yaml
@@ -189,12 +282,30 @@ destination:                # required: see Destination Configs below
   # ... destination-specific fields
 
 sync:                       # optional: all fields have defaults
-  mode: full                # "full" (default) | "incremental" | "upsert" | "replace" | "mirror"  # "upsert" is alias for "full" when upsert_key is set; "replace" does TRUNCATE + INSERT; "mirror" upserts then DELETEs destination rows whose upsert_key was not in the source (#340 — Postgres / MySQL / ClickHouse / Snowflake)
-  match_policy: upsert      # optional (#757): "upsert" (default) | "update_only" (only touch rows that already exist — no-match rows are SKIPPED, counted in SyncResult.skipped with a skipped_no_match breakdown; `drt run` prints "N skipped (M no match)" and --output json adds rows_skipped / rows_skipped_no_match) | "create_only" (only insert rows that don't exist — existing rows untouched). Applies to the upsert write path (mode: full/upsert/incremental); rejected for replace/mirror; fails fast on destinations that don't implement it. Postgres + HubSpot (create/update via POST-409 / PATCH-404); MySQL / other SaaS destinations follow per-PR
+  mode: full                # "full" (default) | "incremental" | "upsert" | "replace" | "mirror". replace/mirror: Postgres, MySQL, ClickHouse, Snowflake, Databricks, BigQuery
+  replace_strategy: truncate # "truncate" (default) | "swap"; only valid with mode: replace
+  match_policy: upsert      # optional (#757): "upsert" (default) | "update_only" (only touch rows that already exist — no-match rows are SKIPPED, counted in SyncResult.skipped with a skipped_no_match breakdown; `drt run` prints "N skipped (M no match)" and --output json adds rows_skipped / rows_skipped_no_match) | "create_only" (only insert rows that don't exist — existing rows untouched). Applies to the upsert write path (mode: full/upsert/incremental); rejected for replace/mirror; fails fast on destinations that don't implement it. Postgres + MySQL + HubSpot + Intercom + Klaviyo profiles + Pipedrive + Salesforce Bulk (Salesforce requires destination.operation: upsert; create_only needs a custom writable external ID); other SaaS destinations follow per-PR
+  write_policy: overwrite  # optional (#1238): "overwrite" (default) | "fill_empty"; fill only NULL/blank destination values, new rows in full; rejected for replace
+  write_policy_overrides:  # optional: exact destination column/property name -> policy
+    lifecycle_stage: overwrite
   mirror:                   # optional (#686): mirror-mode delete behaviour — only valid with mode: mirror
-    strategy: destination   # "destination" (default, #340: diff against the whole destination table — requires drt to own the table) | "tracked" (#686: only DELETE rows drt itself synced, tracked per sync in a drt-managed _drt_synced_keys table in the destination; safe when the application also writes to the table. First run baselines without deleting; lost state re-baselines with a WARN. Postgres / MySQL only for now)
-    scope: [parent_id]      # optional (#687): restrict destination-strategy deletes to rows whose scope-column values appeared in this run's source — the stateless fit for 1:N regeneration (parent + child link rows). Rows under unobserved parents are never touched. Not combinable with strategy: tracked yet. Postgres / MySQL only for now
+    strategy: destination   # "destination" (default: compare with whole target) | "tracked" (delete only drt-owned keys; unsupported on BigQuery) | "diff" (delete exact source-snapshot removals)
+    scope: [parent_id]      # optional: restrict deletes to observed scope values. Works with destination/tracked; tracked+scope on Postgres/MySQL/Snowflake/ClickHouse/Databricks. Rejected with strategy: diff
+  incremental_strategy: cursor # "cursor" (default) | "diff" (#755). diff requires mode: upsert|mirror, no cursor_field, a destination upsert_key, and a Postgres/Snowflake/Databricks/BigQuery source
+  diff:                     # only with incremental_strategy: diff; omitted means hash_columns: all
+    hash_columns: all       # "all" or a non-empty list; key columns are excluded from all
   cursor_field: updated_at  # required when mode=incremental — column name for watermark
+  backfill:                 # optional ADR 0021 fixed half-open windows; cursor strategy only
+    window: 1d              # positive duration for timestamp cursors, positive int for numeric
+    start: "2025-01-01T00:00:00Z" # required first-run lower bound
+    end: "2025-04-01T00:00:00Z"   # optional fixed exclusive ceiling
+  hooks:                    # CONFIG ACCEPTED/VALIDATED, BUT NOT EXECUTED YET (ADR 0022 PR 1)
+    pre_extract:            # source hook; ordered, non-empty object list
+      - sql: "CALL refresh_stage('{{ sync_name }}', '{{ run_id }}')"
+        timeout: 5m         # optional; default 5m, positive, maximum 1h
+    post_load:              # destination hook; same strict object shape
+      - sql: "CALL publish({{ rows_synced }})"
+        timeout: 2m
   watermark:                # optional: remote watermark storage for stateless environments
     storage: local          # "local" (default) | "gcs" | "bigquery"
     bucket: my-bucket       # GCS only
@@ -205,13 +316,37 @@ sync:                       # optional: all fields have defaults
     lag: "1 hour"           # optional (#759): overlap window — re-read this far behind the stored watermark to catch late-arriving rows. Duration string for timestamp cursors ("1 hour", same grammar as freshness.max_age) or positive int for numeric cursors. Storage-sourced watermarks only (never --cursor-value / default_value); the persisted watermark is never lagged. Overlap rows are RE-SENT each run — destination must tolerate duplicates (upsert_key)
   batch_size: 100           # default: 100 — rows per destination call
   on_error: fail            # "fail" (default) | "skip"
+  computed_fields:          # optional (#763): declarative derived columns {field_name: jinja_template}
+    full_name: "{{ row.first_name }} {{ row.last_name }}"   # reads SOURCE column names, like cursor_field / lookups
+    signup_ms: "{{ (row.signup_ts.timestamp() * 1000) | int }}"
+    source_system: "drt-${ENV}"          # constants and ${VAR} substitution both work
+    # transform order: computed_fields -> field_mappings -> mask -> metadata_columns. A SINGLE-EXPRESSION template keeps the
+    # Python value's type ({{ row.n * 1000 }} -> 5000, not "5000"); anything with surrounding text renders
+    # as a string. A computed field can never read another (order-independent, like field_mappings).
+    # Writing an existing column name replaces it in place and reads the ORIGINAL value (phone -> E.164).
+    # Same Jinja env / filters / StrictUndefined as body_template. Syntax is validated at config load;
+    # a missing column is a run-time error under on_error (skip = drop the row, fail = stop and name the field).
+    # WARNING: a null passed THROUGH a filter renders as the string "None" (Jinja stringifies before
+    # filtering) — write {{ (row.phone or '') | replace('-','') }} (parens matter: | binds tighter than
+    # or, so an unparenthesized fallback only applies the filter to '', not to a non-null row.phone).
+    # A bare {{ row.phone }} stays null.
   field_mappings:           # optional (#415): declarative column rename {source_column: destination_field}
-    user_id: id             # applied after extraction + cursor tracking + lookups, just before the destination
-    full_name: name         # cursor_field / lookups use SOURCE names; upsert_key / destination columns use MAPPED names
+    user_id: id             # applied after extraction + cursor tracking + lookups + computed_fields
+    full_name: name         # cursor_field / lookups / computed_fields use SOURCE names; upsert_key / destination columns use MAPPED names
   mask:                     # optional (#427/#660): PII masking — obscure fields before they reach the destination
     email: hash             # "hash" (SHA-256 hex) | "redact" ("[REDACTED]"); keys reference the DESTINATION-facing name (post field_mappings)
     name: { strategy: truncate, length: 2 }  # object form for parameterised strategies (truncate keeps the first N chars)
-    # runs as the LAST transform (after field_mappings); nulls pass through; works on every destination; source SQL untouched
+    # runs as the last SOURCE-DATA transform (after computed_fields and field_mappings); nulls pass through; works on every destination; source SQL untouched
+  metadata_columns:         # optional (#762): opt-in engine-injected bookkeeping columns {synced_at, run_id, sync_name}
+    synced_at: _drt_synced_at  # UTC run-start timestamp, ISO 8601 — one value per run_sync() call, shared by every row it writes
+    run_id: _drt_run_id        # CLI-invocation-level id; null for library callers of run_sync() that pass none
+    sync_name: _drt_sync_name  # the sync's own name — off by default even when the other two are set
+    # runs LAST of every transform (after mask) — column names here are already destination-facing (chosen
+    # directly, not derived), and values are engine bookkeeping, not source data, so nothing to rename/mask.
+    # Target column must already exist on the destination (dict enrichment, not DDL). Flows to every
+    # destination that takes a list[dict], including file/blob. A DLQ'd record's columns reflect the
+    # ORIGINAL failed attempt — drt retry resends the stored record verbatim, values are not refreshed.
+  idempotency_key: "{{ row.id }}" # optional (#1099): per-record key for state.idempotency's Postgres warehouse ledger; defaults to destination upsert_key when available
   dlq:                      # optional (#278): Dead Letter Queue — persist per-record load failures for replay
     enabled: false          # default: false (opt-in) — writes FULL records to .drt/dlq/<sync>.jsonl (a PII decision)
     max_records: 10000      # default: 10000 — cap queue size; oldest entries dropped past this (0 = unbounded)
@@ -238,6 +373,7 @@ sync:                       # optional: all fields have defaults
 # Priority order: destination.retry > sync.retry > RetryConfig defaults.
 # destination:
 #   type: notion
+#   retry_creates: false    # default; Notion page creation is blind (ADR 0023)
 #   retry:
 #     max_attempts: 7       # only this destination retries 7 times
 
@@ -281,6 +417,190 @@ tests:                      # optional: post-sync validation (DB destinations on
     severity: warn                    # optional on every type: "warn" | "error" (default)
 ```
 
+`sync.backfill` executes sequential `[low, high)` cursor windows and resumes
+from the exclusive boundary checkpoint written after each fully consumed,
+finalized, DLQ-flushed, destination-acknowledged window. Empty windows advance.
+Missing/null/out-of-range source cursors always fail the window; `on_error:
+skip` applies only to destination row failures. Slice 3 execution is limited to
+`drt run` and MCP `drt_run_sync`. Dry-run/diff, `--limit`, `--cursor-value`,
+`drt run --backfill-start/--backfill-end` (MCP `backfill_start`/`backfill_end`) override the range of exactly one selected `sync.backfill` sync: integers for a numeric backfill, ISO-8601 instants for a timestamp one; a start below the checkpoint is a bounded replay that never moves the checkpoint back; mutually exclusive with `--cursor-value`, `--full-refresh` and `--limit`.
+`--full-refresh`, build, serve, library default, Airflow/Prefect/Dagster,
+test, plan/apply, exact replay, and retry are refused. Same-sync concurrent runs
+and downgrading drt against backfill-written state are unsupported. Use `drt
+state reset`, never hand-edit state; `--runs` retains the cursor/boundary pair
+and `--watermark` clears both. See `docs/guides/windowed-backfill.md`.
+
+`sync.hooks` cannot be combined with `sync.backfill`. Hook SQL is preserved for
+strict phase-aware rendering and is not affected by CLI/MCP invocation vars.
+The configuration and validation surface is present, but hooks are **not yet
+executed** in this release. See `docs/guides/sync-hooks.md`.
+
+### Write policy (`sync.write_policy`, #1238)
+
+`write_policy: fill_empty` writes a column only when the destination's value is
+NULL, an empty string or only spaces; an existing value is never replaced (new rows
+are inserted in full). `write_policy_overrides` sets one column the other way. A
+non-text column is empty only when NULL; a stored `0` is a value. Supported on
+**PostgreSQL and MySQL** (upsert and `update_only`), **Snowflake** (the upsert
+`MERGE` path, including mirror), and **Databricks** (the staging-sourced Delta
+`MERGE`, composed with sparse-row presence flags, including mirror), and
+**BigQuery** (each typed-temp-table sparse `MERGE`, including mirror), and
+**HubSpot** (fail-closed batch read of ≤100 IDs, then filtered PATCH; new records
+POSTed in full). Snowflake, Databricks, and BigQuery do not support `update_only`;
+HubSpot does. Other destinations fail fast. The three warehouse destinations
+require destination `mode: merge` for an ordinary upsert
+(`sync.mode: mirror` forces it); `mode: insert` is refused rather than silently
+ignoring the policy. Databricks and BigQuery semi-structured columns are empty
+only when SQL NULL. BigQuery determines text columns from the target schema. If
+the target table does not exist (`NotFound`), it uses NULL-only semantics because
+there is no schema yet; any other schema lookup failure fails the batch.
+Duplicate source keys that match one target row can make Databricks or BigQuery
+reject the ambiguous `MERGE`. Destination diff/plan applies `fill_empty`, validates
+source override names, counts `kept_values`, and models repeated keys as
+first-writer-wins only for PostgreSQL, MySQL, Snowflake, and Databricks. HubSpot
+models repeated IDs first-writer-wins in its live read/filter path and reports
+exact kept-property counts in `SyncResult.kept_values`. BigQuery and HubSpot are
+not queryable destinations, so `drt plan` and `--dry-run --diff` report them as
+unsupported and do none of those preview operations (HubSpot API-backed diff is
+tracked by #472).
+Rejected for `mode: replace`. A name in `write_policy_overrides` that is not a
+column of the destination table is an error (nothing written; needs introspection),
+and supported plan/diff destinations report it as unavailable when the source does
+not produce it. HubSpot instead validates exact, case-sensitive override names
+once against its properties API when the token has schema access; 401/403/404,
+unusable responses, transport failures, and exhausted 5xx retries skip this
+best-effort validation with a warning.
+
+```yaml
+sync:
+  mode: upsert
+  write_policy: fill_empty
+  write_policy_overrides:
+    lifecycle_stage: overwrite
+```
+
+### Column contracts (`columns:` / `contract:`, v1.3, #761/#896)
+
+```yaml
+columns:                          # optional; presence declares the model's output
+  - {name: email, type: string, description: Primary identifier}
+  - {name: lifetime_value, type: number}   # string|number|integer|boolean|timestamp|date|json
+contract:
+  enforced: true                  # fail the run before anything is loaded
+  on_extra_columns: fail          # fail (default) | ignore | drop
+  # source: dbt                   # derive columns from an ENFORCED dbt model contract
+```
+
+The first extracted batch is checked before the first destination write; a violation is an
+ordinary failed run (and a failed `drt plan`). `source: dbt` resolves an unqualified
+`ref('model')` through `target/manifest.json` once at load time (`--manifest-path` on
+`validate`/`run`/`plan`/`apply`/`docs generate`); a hand-written `columns:` block wins; a model
+without an enforced dbt contract, a missing manifest, an ambiguous ref or an unmappable type is a
+validation error. Guide: `docs/guides/column-contracts.md`.
+
+### Managed destination tables (`manage_table` / `on_schema_change`, v1.3, #760)
+
+PostgreSQL and MySQL destinations only (other destinations reject the keys at validation):
+
+```yaml
+destination:
+  type: postgres
+  table: public.users_enriched
+  upsert_key: [id]
+  manage_table: true              # CREATE TABLE if missing (default false)
+  on_schema_change: fail          # fail (default) | ignore | append_new_columns
+```
+
+Checked after the first batch (and per batch) before the write. Created columns take their type from
+the declared `columns:` (else `TEXT`); added columns are nullable; drt never drops, renames or
+retypes. `drt plan` and `--dry-run` report the DDL without running it; executed DDL is recorded in
+run history. Guide: `docs/guides/managed-destination-tables.md`.
+
+### Catalog metadata (`meta:`, v1.3, #1226)
+
+`meta: {owner, owner_email, maturity: high|medium|low}` has no runtime effect; it feeds the docs
+site, the manifest (schema v8; `owner_email` only with `--full-labels`) and dbt exposures (never the
+e-mail). Freshness is *declared* via `alerts.on_stale` and checked with `drt status --check`.
+
+### Change guards (`sync.guards`, #1218)
+
+Limits on how much one run may change. They are evaluated against the change set
+`drt plan` computes: `drt plan` reports a trip (exit code unchanged) and
+`drt apply` refuses to write (`--force-guards` overrides and is recorded in
+`run_results.json`). PostgreSQL/MySQL/Snowflake (and Databricks/BigQuery/ClickHouse, which count first because they cannot roll a DELETE back) run mirror DELETEs in a transaction (Snowflake opens an explicit `BEGIN`; it autocommits otherwise), judge
+the actual affected-row count and roll back on a trip; guarded swaps count
+missing keys under a table lock. A refusal is a failed run (exit 1), commits no
+delete/swap, and does not advance the watermark. `drt run --force-guards`
+proceeds and records `guards: {tripped: [...], forced: true}`. MCP
+`force_guards=true` additionally requires and records `approved_by`; apply force
+is bounded to the reviewed trip and refuses a larger late value. Unknown keys
+are rejected, so a typo cannot silently disable a guard. Percentage decisions
+use exact decimal arithmetic (display remains rounded).
+
+```yaml
+sync:
+  mode: mirror
+  guards:
+    max_creates: 10000     # rows to create (incl. append-only inserts)
+    max_deletes: 500       # rows to delete (mirror / replace)
+    max_delete_pct: 10     # deletes as % of the rows the delete pass looked at
+    max_updates_pct: 50    # updates as % of source rows
+```
+
+A percentage that cannot be evaluated (a delete strategy that does not report
+how many rows it looked at, such as `strategy: diff`) trips the guard instead of
+passing; use `max_deletes` there. Destination mirror counts the exact scoped
+DELETE and baseline; tracked mirror counts its staged state diff; replace-swap
+compares live and shadow row counts and drops a refused shadow. Replace-truncate
+is unguarded at run time. `max_creates` and `max_updates_pct` remain plan/apply-only.
+
+### Snapshot-diff incremental and diff mirror (#755/#1110)
+
+`incremental_strategy: diff` is for curated models that have no reliable
+watermark column. Postgres, Snowflake, Databricks, and BigQuery sources
+materialize the full query result under the profile's `managed_schema` and
+classify added, changed, and removed rows with server-side joins on
+`destination.upsert_key`. Added/changed rows take the normal upsert path.
+
+```yaml
+destination:
+  type: bigquery
+  project: target-project
+  dataset: serving
+  table: customers
+  mode: merge
+  upsert_key: [id]
+
+sync:
+  mode: mirror
+  incremental_strategy: diff
+  diff:
+    hash_columns: [email, plan]  # or all (default)
+  mirror:
+    strategy: diff
+```
+
+The source baseline advances only after a successful, non-dry-run,
+**unlimited** delivery. `--limit` sends a prefix without promoting the full
+snapshot, so skipped rows remain eligible on the next run. Same-sync overlap
+is unsupported (best-effort replacement detection exists, but it is not a
+lock). This strategy requires source-warehouse create/write/drop privileges;
+cursor incremental remains the read-only alternative.
+
+`mirror.strategy: diff` consumes only the exact removed-key set and works on
+Postgres, MySQL, Snowflake, ClickHouse, Databricks, and BigQuery destinations.
+It requires `incremental_strategy: diff` and rejects `mirror.scope`.
+
+### Dry-run diff: omission semantics (#1138)
+
+`drt run --dry-run --diff` preserves the distinction between a missing field
+and an explicit `null`. For an upsert/partial update, an omitted destination
+column is left untouched; replace mode reports the column as `<default>`
+because the rebuilt row receives the target's declared default; append-only
+writes are labelled INSERT. JSON output carries the same action/field
+semantics. Mirror previews also report the destination-key scan, including a
+completed scan that found no deletions and a scan that was unavailable.
+
 ### `query` — custom SQL tests (#779)
 
 Escape hatch for anything the five fixed types can't express. `{{ table }}` renders to the
@@ -308,6 +628,56 @@ debugging **snapshot of the current run** — each run overwrites the file, and 
 passes has its stale sample removed). **`sync.mask` (#427) is applied before anything is
 written** — masked columns are masked in the failure file, never the raw value. `row_count` has
 no per-row failure concept, so nothing is written for it. Off by default.
+
+---
+
+## `unit_tests` — offline transform-pipeline tests (#780)
+
+A sibling of `tests:` at the top level of a sync file, not nested under it — `tests:` queries the
+**destination** after a real sync; `unit_tests:` never touches a destination at all.
+
+```yaml
+name: users_to_hubspot
+model: ref('users')
+destination: { type: hubspot, api_key_env: HUBSPOT_KEY, object_type: contacts }
+
+sync:
+  field_mappings: { first: given_name }
+  mask: { email: hash }
+
+unit_tests:                                   # optional: offline transform-pipeline tests
+  - name: masks_email_and_renames             # required: label, shown in output
+    given:                                    # required: fixture rows (>= 1), source column names
+      - { id: 1, email: "alice@example.com", first: "Alice", last: "Doe" }
+    expect:                                   # required: expected rows (>= 1), destination-facing names
+      - { id: 1, given_name: "Alice" }        # subset match — undeclared keys in the real
+                                               # output are ignored (see below)
+```
+
+```bash
+drt test --unit                          # text
+drt test --unit --output json            # json
+drt test --unit --select users_to_hubspot --fail-fast
+```
+
+**What it runs.** `given` rows are pushed through the *real* engine transform chain —
+`field_mappings` → `mask` (and any other stage the engine applies before `destination.load()`) —
+via a fake source and a capturing destination, so `given` uses **source** column names (the same
+names `cursor_field` and `lookups` read) and `expect` uses **destination-facing** names
+(post-rename, post-mask). No network call, no credential, no destination connection.
+
+**`expect` is a subset match per row**, not exact-record equality — only the keys a test declares
+are checked, so a sync's source columns growing later doesn't break every existing unit test. Row
+**count** is still checked exactly: a transform that drops or duplicates a row is exactly what a
+unit test exists to catch.
+
+**Not supported yet:** a sync whose destination has `lookups:` configured — lookups resolve
+against the real destination, and there is no fake for that. `drt test --unit` reports it as a
+failed test (not a crash) naming the reason. Mutually exclusive with `--dry-run` and
+`--store-failures`, which are destination-connected concepts unit tests don't have.
+
+Prior art: dbt unit tests (`given` / `expect` YAML, no live data); Census / Hightouch mapper
+previews with sample records.
 
 ---
 
@@ -497,6 +867,10 @@ alerts:
   on_failure:                      # hard failure (#414) — fires when the sync errors out
     - { type: slack, webhook_url_env: SLACK_WEBHOOK_URL }
     - { type: webhook, url_env: PAGERDUTY_URL }   # webhook covers PagerDuty etc.
+  on_stale:                        # sync-level freshness (#1224) — evaluated by `drt status --check`
+    max_age: 6h                    # age of the last successful run (30m, 6h, 2d, 1w)
+    never_run: warn                # warn | error — no run on record at all
+    channels: []                   # used by `drt status --check --notify`
   on_degraded:                     # partial degradation (#784) — thresholds on post-sync metrics
     channels:                      # same channel types as on_failure; empty => JSON-only (CI)
       - { type: slack, webhook_url_env: SLACK_WEBHOOK_URL }
@@ -537,7 +911,40 @@ destination:
   auth:                                      # optional — see Auth Configs
     type: bearer
     token_env: MY_API_TOKEN
+  retry_creates: false                       # default; true restores duplicate-risk blind POST replay
+  native_idempotency_key: "{{ sync_name }}:{{ row.id }}" # optional (#897), record mode
+  native_idempotency_header: Idempotency-Key # default; change for APIs using another header
 ```
+
+`body_mode` (#770) — send N records per request instead of one-request-per-row, for bulk endpoints:
+
+```yaml
+destination:
+  type: rest_api
+  url: "https://api.example.com/bulk"
+  body_mode: batch                           # default: record (one row per request)
+  max_records_per_request: 100               # optional — splits the engine's sync.batch_size chunk further
+  batch_template: |                          # required when body_mode: batch — rows=<post-mapping records>
+    {"records": {{ rows | tojson_safe }}}
+  error_path: "results"                      # optional dotted path to an index-aligned response list;
+                                              # null = success, non-null = that row's error (skip/fail per on_error)
+  native_idempotency_key: "{{ sync_name }}:{{ request_id }}" # batch mode: row is unavailable; request_id is stable across retries of one HTTP chunk
+```
+Rate limiting is charged once per outer request in batch mode (a request now buys N records of throughput);
+`on_error: fail` stops after the first sub-chunk containing any failure. See `docs/connectors/rest-api.md`.
+
+`native_idempotency_key` is rendered once before drt's retry loop and sent in
+`native_idempotency_header`. It protects against an ambiguous HTTP response
+only when the receiving API actually deduplicates that header and the rendered
+record-mode value is non-empty. Batch POST remains blind: its generated
+`request_id` is local to one chunk/run and proves no receiver behavior. Unkeyed
+record POST and every batch POST stop after an ambiguous transport failure or
+retryable 5xx with a delivery-unknown RowError. HTTP 429 and proven pre-send
+connection failures remain retryable. `retry_creates: true` restores blind POST
+replay with a warning. Several other
+fire-and-forget destination configs accept the field only so `drt validate`
+can warn that their APIs offer no mechanism to wire it to; do not treat a
+warning-only field as retry protection.
 
 ### `type: slack`
 
@@ -548,6 +955,7 @@ destination:
   webhook_url_env: SLACK_WEBHOOK_URL           # env var name
   message_template: "New user: {{ row.name }} ({{ row.email }})"  # Jinja2, default: "{{ row }}"
   block_kit: false                             # true = message_template is Block Kit JSON
+  retry_creates: false                         # default; true can duplicate messages
 ```
 
 Block Kit example:
@@ -564,6 +972,11 @@ Block Kit example:
     }
 ```
 
+Slack Incoming Webhook POST is blind: no documented replay key or returned
+message timestamp. Ambiguous failures become delivery-unknown RowErrors after
+one POST; inspect Slack before replay. 429 and proven pre-send connection errors
+still retry. `retry_creates: true` restores the legacy replay with a warning.
+
 ### `type: discord`
 
 ```yaml
@@ -573,6 +986,7 @@ destination:
   webhook_url_env: DISCORD_WEBHOOK_URL                 # env var name
   message_template: "New user: {{ row.name }} ({{ row.email }})"  # Jinja2, default: "{{ row }}"
   embeds: false                                        # true = message_template is embeds JSON
+  retry_creates: false                                 # default; true can duplicate messages
 ```
 
 Embeds example:
@@ -589,6 +1003,12 @@ Embeds example:
       ]
     }
 ```
+
+Discord Execute Webhook POST is blind: the documented parameters expose no
+idempotency key (`wait` confirms; it does not deduplicate). Ambiguous failures
+become delivery-unknown RowErrors after one POST; inspect Discord before replay.
+429 and proven pre-send connection errors still retry. `retry_creates: true`
+restores the legacy replay with a warning.
 
 ### `type: github_actions`
 
@@ -607,14 +1027,20 @@ destination:
   auth:
     type: bearer
     token_env: GITHUB_TOKEN       # needs actions:write permission
+  retry_creates: false            # default; true can start a second workflow run
 ```
+
+`workflow_dispatch` carries no idempotency key, so it is a blind create: an
+ambiguous failure becomes a delivery-unknown RowError after one request (429 and
+proven pre-send connection errors still retry). `retry_creates: true` restores
+the legacy replay with a warning.
 
 ### `type: hubspot`
 
 ```yaml
 destination:
   type: hubspot
-  object_type: contacts           # "contacts" | "deals" | "companies", default: "contacts"
+  object_type: contacts           # contacts | companies | deals | custom object name/ID
   id_property: email              # default: "email" — upsert deduplication key
   properties_template: |          # optional Jinja2 template → JSON object of HubSpot properties
     {
@@ -626,7 +1052,91 @@ destination:
   auth:
     type: bearer
     token_env: HUBSPOT_TOKEN      # Private App token with CRM write scope
+  retry_creates: false            # default; true allows duplicate-risk blind replay
 ```
+
+HubSpot supports `sync.write_policy: fill_empty` for `mode: full`, `upsert`, and
+`incremental`, including `write_policy_overrides` and every `match_policy`. It
+performs one rate-limited, retried batch read per ≤100 rendered records. A 207 is
+accepted only when absent results have `OBJECT_NOT_FOUND` errors whose non-empty
+ID lists contain only requested inputs; one error may group multiple IDs. Any
+other error, status absent or not exactly `COMPLETE`, or missing/malformed
+`results` fails the group closed. Batch read and PATCH-by-`idProperty` require a
+unique-valued property or `hs_object_id`; a non-unique property such as
+`dealname` produces row errors and no writes. Existing non-empty fill-only
+properties are omitted from PATCH, while
+new records are POSTed in full; a POST-409 create race is a row error that asks
+the operator to re-run, never an unfiltered PATCH.
+
+Every HubSpot update (PATCH) is addressed by `id_property` and leaves it out of
+the body, because HubSpot rejects read-only properties in an update. The
+read-only `hs_object_id` therefore works as `id_property` for existing companies
+and deals with `match_policy: update_only` (with or without `fill_empty`).
+Creates still POST every rendered property, `id_property` included. An update
+with nothing beyond `id_property` is never sent as an empty PATCH: `update_only`
+skips the row without a request, and an `upsert` POST answered with 409
+completes the write.
+
+Property names are lowercase and case-sensitive. Override names are checked once
+per object type and resolved token through the properties API when accessible,
+and validation is skipped with a warning otherwise. Duplicate IDs within one
+load are first-writer-wins; across engine batches they rely on the next read
+seeing the previous write, so a small stale window is possible. Rate limiting
+counts logical operations, not internal
+retries or the default-policy POST-409-to-PATCH fallback. A row with nothing to
+write beyond `id_property` is skipped without incrementing `skipped_no_match`;
+the aggregated `SyncResult.kept_values` counts kept properties and `drt run`
+prints them. This leg is mock-verified only, not verified against a live HubSpot
+account. HubSpot has no `drt plan` / `--dry-run --diff` support today (#472).
+
+After a lost create response or retryable 5xx, drt searches the same standard or
+custom object type with an exact `EQ` filter on the rendered `id_property`. One
+result is accepted and receives an ID-addressed update for `upsert`; multiple IDs
+are refused, and no result fails delivery-unknown because HubSpot documents search
+index lag after creates. A missing/empty `id_property` is a blind create and also
+fails closed. HTTP 429 and proven pre-send connection failures remain retryable,
+as do searches, batch reads, and addressed updates. `retry_creates: true` permits
+a blind replay after a miss and emits a duplicate-object-risk warning. See the
+[HubSpot connector docs](../connectors/hubspot.md) for recovery steps and the
+mock-only verification boundary.
+
+### `type: intercom`
+
+```yaml
+destination:
+  type: intercom
+  properties_template: |
+    {
+      "role": "user",
+      "external_id": "{{ row.customer_id }}",
+      "email": "{{ row.email }}",
+      "name": "{{ row.name }}"
+    }
+  auth:
+    type: bearer
+    token_env: INTERCOM_TOKEN
+  retry_creates: false                  # default; true allows duplicate-risk blind replay
+  retry:                                # optional: overrides sync.retry as a whole
+    max_attempts: 3
+    initial_backoff: 1.0
+  rate_limit:                           # optional: overrides sync.rate_limit as a whole
+    requests_per_second: 10
+sync:
+  mode: upsert
+  match_policy: upsert                  # upsert | update_only | create_only
+```
+
+`upsert` creates a contact and follows Intercom's duplicate `409` ID with an
+addressed update; `create_only` treats a duplicate conflict as a policy skip;
+`update_only` uses a rendered Intercom `id` directly or searches with exact `=`
+filters on rendered `external_id` and/or `email`. Multiple search matches fail
+closed. After a lost create response or retryable 5xx, drt performs the same exact
+search: one contact is accepted (and updated for `upsert`), multiple IDs are a
+RowError, and no match fails delivery-unknown because Intercom says a new contact
+can take minutes to appear in search. HTTP 429 and proven pre-send connection
+failures remain retryable. `retry_creates: true` permits a blind replay after a
+miss and warns about duplicate-contact risk. See the
+[Intercom connector docs](../connectors/intercom.md).
 
 ### `type: zendesk`
 
@@ -643,7 +1153,15 @@ destination:
       "health_score": "{{ row.health_score }}",
       "plan": "{{ row.plan }}"
     }
+  retry_creates: false                   # default; true restores blind replay (duplicate risk)
 ```
+
+Replay safety is endpoint-specific. A **user** request is replay-safe only when every row
+carries a non-blank string `email` or `external_id` (a user `id`, including one copied by
+`id_field`, is not a create-or-update-many match key). An **organization** is replay-safe
+only with a valid positive numeric `id` or a non-blank string `external_id` (`email` and
+`name` do not count). Any other row is a blind create: an ambiguous failure becomes a
+delivery-unknown RowError after one request; `retry_creates: true` restores the replay.
 
 > Users are upserted through `users/create_or_update_many` in 100-record batches. Organizations use `organizations/create_or_update` per row. Custom fields are sent as `user_fields` or `organization_fields`.
 
@@ -660,7 +1178,12 @@ destination:
   summary_template: "Alert: {{ row.title }}"         # required: Jinja2 template
   description_template: "Details: {{ row.body }}"    # required: Jinja2 template
   issue_id_field: issue_id              # default: "issue_id" — if present in row, updates the issue; otherwise creates
+  retry_creates: false                  # default; true can create a duplicate issue
 ```
+
+Issue creation is blind (no documented idempotency key): ambiguous failures become
+delivery-unknown RowErrors after one POST. Updates address one issue id and keep
+normal retries. `retry_creates: true` restores blind create replay with a warning.
 
 > **Create vs Update:** If the row contains the `issue_id_field` column (default: `issue_id`), the destination updates that Jira issue (PUT). Otherwise, it creates a new issue (POST). Description is rendered as Atlassian Document Format (ADF) for Jira REST API v3.
 
@@ -677,6 +1200,12 @@ destination:
 ```
 
 > `overwrite` clears the sheet then writes header + data rows. `append` adds data rows only.
+
+Google Sheets columns are positional. The first batch fixes the column set as
+the first-seen union of all keys in that batch; missing values become empty
+cells. A later batch that introduces a new column fails with `column mismatch`
+instead of silently dropping it. Increase `sync.batch_size` when sparse fields
+may first appear late.
 
 ### `type: postgres` (destination)
 
@@ -754,6 +1283,33 @@ destination:
   connection_string_env: CH_CONN       # alternative: full connection string
 ```
 
+### `type: bigquery` (destination)
+
+```yaml
+destination:
+  type: bigquery
+  project: my-gcp-project
+  dataset: serving
+  table: customer_scores
+  location: US                         # optional
+  method: application_default          # default; or keyfile
+  # keyfile: /path/to/service-account.json # only with method: keyfile
+  mode: merge                          # insert (default) | merge
+  upsert_key: [id]                     # required for merge and sync.mode: mirror
+
+sync:
+  mode: mirror                         # also supports replace
+  # replace_strategy: swap             # replace only: truncate (default) | swap
+  # mirror: {strategy: diff}           # requires incremental_strategy: diff
+```
+
+BigQuery `sync.mode: replace` uses load jobs; `replace_strategy: swap` builds a
+per-run shadow and atomically copies it over the target. Mirror forces MERGE,
+supports composite keys and `mirror.scope`, and stages observed keys for one
+end-of-sync anti-join delete. `mirror.strategy: tracked` is unsupported;
+`strategy: diff` stages only source-snapshot removals. The target table must
+already exist.
+
 ### `lookups` (DB destinations: postgres, mysql, clickhouse)
 
 Resolve foreign key values by querying the destination DB during sync.
@@ -793,7 +1349,14 @@ destination:
   webhook_url_env: TEAMS_WEBHOOK_URL   # env var for Incoming Webhook URL
   message_template: "New alert: {{ row.message }}"  # Jinja2 plain text
   adaptive_card: false                 # true = message_template is Adaptive Card JSON
+  retry_creates: false                 # default; true can duplicate messages/workflow triggers
 ```
+
+Teams Incoming Webhook / Workflows POST is blind: Microsoft documents no client
+dedup key. Ambiguous failures become delivery-unknown RowErrors after one POST;
+inspect Teams and the workflow run history before replay. 429 and proven
+pre-send connection errors still retry. `retry_creates: true` restores the
+legacy replay with a warning.
 
 ### `type: parquet`
 
@@ -827,7 +1390,12 @@ destination:
   team_id: "TEAM-ID"                   # required: Linear team ID
   title_template: "{{ row.title }}"    # Jinja2 template for issue title
   description_template: "{{ row.body }}"  # Jinja2 template for description
+  retry_creates: false                 # default; true can create a duplicate issue
 ```
+
+`issueCreate` is treated as blind (no verified replay key): ambiguous failures become
+delivery-unknown RowErrors after one request; 429 and proven pre-send connection
+errors still retry. `retry_creates: true` restores the legacy replay with a warning.
 
 ### `type: sendgrid`
 
@@ -839,7 +1407,34 @@ destination:
   to_field: email                      # row field for recipient email
   subject_template: "Alert: {{ row.title }}"  # Jinja2 template
   body_template: "{{ row.message }}"   # Jinja2 template for email body
+  retry_creates: false                 # default; true can send duplicate email
 ```
+
+SendGrid Mail Send is blind. `batch_id` controls scheduled-send grouping and
+`custom_args` are event metadata; neither is documented as a replay-dedup key.
+Ambiguous failures become delivery-unknown RowErrors after one POST; inspect
+SendGrid activity before replay. 429 and proven pre-send connection errors still
+retry. `retry_creates: true` restores the legacy replay with a warning.
+
+### `type: twilio`
+
+```yaml
+destination:
+  type: twilio
+  account_sid_env: TWILIO_ACCOUNT_SID
+  auth_token_env: TWILIO_AUTH_TOKEN
+  from_number: "+15551234567"
+  to_template: "{{ row.phone }}"
+  message_template: "Your order {{ row.order_id }} shipped."
+  retry_creates: false                 # default; true can send/bill duplicate SMS
+```
+
+Twilio's classic Messages create endpoint is blind: its request contract has no
+documented client replay key. `I-Twilio-Idempotency-Token` applies to Twilio's
+outbound webhook retries, not this API request. Ambiguous failures become
+delivery-unknown RowErrors after one POST; inspect Twilio message logs before
+replay. 429 and proven pre-send connection errors still retry.
+`retry_creates: true` restores the legacy replay with a warning.
 
 ### `type: staged_upload`
 
@@ -850,6 +1445,7 @@ For APIs that require file upload → job trigger → poll for completion
 destination:
   type: staged_upload
   format: csv                          # "csv" | "json" | "jsonl"
+  rate_limit_key: vendor-account-a     # optional stable, non-secret quota identity; public YAML alias for internal rate_limit_key_override
   stage:
     url: "https://upload.example.com/files"
     method: POST
@@ -879,6 +1475,86 @@ destination:
     interval_seconds: 30               # default: 30
     timeout_seconds: 3600              # default: 3600
 ```
+
+When `rate_limit_key` is unset, staged upload derives its limiter identity
+from the rendered poll hostname (or trigger hostname without polling). Set it
+when one vendor quota spans regional hosts or independent accounts share a
+host. Configs with the same explicit key share one limiter bucket.
+
+---
+
+### `type: pipedrive`
+
+No extra package is needed.
+
+```yaml
+destination:
+  type: pipedrive
+  api_token_env: PIPEDRIVE_API_TOKEN     # default; or api_token (prefer the env var)
+  base_url: https://api.pipedrive.com/api/v2   # optional, https only: this is the default
+  object: person                         # only person is supported for now
+  match_field: email                     # email | name | phone: column for the exact search
+  retry_creates: false                   # default; true allows duplicate-risk blind create replay
+  retry:                                 # optional: overrides sync.retry as a whole
+    max_attempts: 3
+    initial_backoff: 1.0
+  rate_limit:                            # optional: overrides sync.rate_limit as a whole
+    requests_per_second: 5
+sync:
+  mode: full                             # full/incremental/upsert; replace/mirror rejected
+  match_policy: upsert                   # upsert | update_only | create_only
+  field_mappings:
+    customer_tier: 9d5bd2d0f3a3c5ee1b2c3d4e5f60718293a4b5c6   # Pipedrive custom-field key
+```
+
+Each row is looked up with an exact search on `match_field`; one match is updated
+(`PATCH`), no match is created (`POST`), and more than one match is a RowError with
+nothing written. `name`, `owner_id`, `org_id`, `visible_to` and `label_ids` pass
+through, `email`/`phone` become `emails`/`phones` lists (sent only when a person is created), and every other column goes to
+`custom_fields`, so `field_mappings` must rename it to Pipedrive's 40-character key (an
+unknown key is rejected by Pipedrive and becomes a per-row error). The token is sent in
+the `x-api-token` header. If a create response is lost or returns 5xx, drt re-searches by
+the exact `match_field`: one result is success, multiple results are a RowError, and no
+result fails delivery-unknown because the search index may lag. `retry_creates: true`
+allows a blind replay after a miss and can create a duplicate; 429 and pre-send connection
+failures remain retryable without it. Each row costs about 25 API tokens (search 20 + write 5). See
+[Pipedrive connector docs](../connectors/pipedrive.md).
+
+### `type: sqs`
+
+Requires `pip install 'drt-core[sqs]'`; boto3 is optional and lazily imported.
+
+```yaml
+destination:
+  type: sqs
+  queue_url_env: SQS_QUEUE_URL            # required: environment/secret reference to queue URL
+  region: us-east-1                      # optional: boto3's default when omitted
+  message_group_id_field: customer_id    # required for FIFO; omit for standard queues
+  deduplication_id_field: event_id       # FIFO only; optional with content-based deduplication
+  retry:                                # optional: overrides sync.retry as a whole
+    max_attempts: 3
+    initial_backoff: 1.0
+  rate_limit:                           # optional: overrides sync.rate_limit as a whole
+    requests_per_second: 20
+    burst: 5
+sync:
+  mode: full                            # full/incremental/upsert append; replace/mirror rejected
+```
+
+FIFO is inferred from the **resolved queue URL** ending in `.fifo`.
+Standard queues reject both FIFO ID fields. ID values must render as
+1–128 ASCII letters, digits, or punctuation; missing, Unicode, whitespace,
+and control-character IDs fail locally with a RowError.
+The resolved URL keys request pacing by queue, account, and regional endpoint;
+environment aliases for the same queue share one limiter.
+
+HTTP 200 responses are checked per entry. Successful entries are never included
+in partial-failure retries; sender faults fail immediately, while transient
+failed entries alone retry with destination > sync > default settings.
+Within a run, FIFO sends at most one pending entry per group and blocks later
+entries after a permanent failure. Use SQL `ORDER BY` for extraction order.
+Delivery is at least once: earlier batches remain delivered after a hard
+failure, so consumers should be idempotent. See [SQS connector docs](../connectors/sqs.md).
 
 ---
 
@@ -932,11 +1608,75 @@ destination:
   conversion_value_field: revenue      # optional: row field for conversion value
   currency_code: JPY                   # default: USD
   developer_token_env: GOOGLE_ADS_DEVELOPER_TOKEN
+  native_idempotency_key: "{{ row.order_id }}" # optional: ClickConversion.orderId; a reused key is successful deduplication
+  cloud_project_id: "my-gcp-project"   # optional (#1157): the GCP project owning this config's OAuth client credentials -- the real rate-limit quota boundary under Google's Cloud-project-based access model; when unset, falls back to sharing a bucket per developer_token_env
   auth:
     type: oauth2_client_credentials
     token_url: "https://oauth2.googleapis.com/token"
     client_id_env: GOOGLE_ADS_CLIENT_ID
     client_secret_env: GOOGLE_ADS_CLIENT_SECRET
+```
+
+### `type: klaviyo` — replay-safe profiles and safe historical events
+
+```yaml
+destination:
+  type: klaviyo
+  api_key_env: KLAVIYO_API_KEY
+  endpoint: event                       # profile (default) | event
+  email_field: email
+  metric_name_field: event_name         # or metric_name: Purchased
+  unique_id_field: event_id             # required for events; stable dedup id
+  time_field: occurred_at               # optional
+  value_field: amount                   # optional
+  backfill: true                        # event only: record history without firing live flows
+  revision: "2026-07-15"                # default and minimum when backfill=true
+  retry_creates: false                   # duplicate-risk profile/list escape hatch
+```
+
+Use `backfill: true` for a first full event load or historical
+`--cursor-value` replay so Klaviyo still records metrics/segmentation events
+without re-triggering customer-facing automations. It is rejected for profile
+mode and with a revision older than `2026-07-15`; turn it back off for live
+incremental events.
+
+For `endpoint: profile`, default `upsert` uses Klaviyo's native email-keyed
+`POST /api/profile-import` create-or-update endpoint, so retries reuse the same
+logical identity. `create_only` uses `POST /api/profiles/` and reconciles an
+ambiguous response with an exact email filter; `update_only` uses the same lookup
+and an ID-addressed PATCH. One match is accepted, multiple matches are refused,
+and a miss fails delivery-unknown because read visibility may lag. List-membership
+POSTs use the same fail-closed reconciliation rule. `retry_creates: true` allows
+a blind replay after a miss and emits a duplicate-risk warning. 429 and proven
+pre-send connection failures remain retryable; searches and ID-addressed updates
+keep normal retries. These paths are mock-verified only; no live Klaviyo account
+was available. Non-default match policies are rejected for `endpoint: event`.
+Event retries are keyed by the required stable `unique_id_field` together with
+the profile and metric, matching Klaviyo's documented deduplication tuple;
+`backfill` remains part of the unchanged retried payload.
+
+### `type: meta_conversions`
+
+```yaml
+destination:
+  type: meta_conversions
+  pixel_id: "123456789012345"          # required: Meta Pixel/data-source id
+  access_token_env: META_CONVERSIONS_ACCESS_TOKEN
+  api_version: v25.0                    # configurable Graph API version
+  action_source: website               # default: website
+  event_name: Purchase                  # exactly one of fixed/field name
+  # event_name_field: event_name
+  event_time_field: occurred_at         # required: Unix-seconds row field, real transaction time
+  event_id_field: event_id              # required: pair with the browser Pixel event id (Pixel<->server dedup; server<->server retry dedup is not documented)
+  event_source_url_field: page_url
+  email_field: email                    # normalized + SHA-256 → user_data.em[]
+  phone_field: phone                    # digits only + SHA-256 → user_data.ph[]
+  client_ip_address_field: client_ip    # plain text; never hashed
+  client_user_agent_field: user_agent   # plain text; never hashed
+  fbc_field: fbc                        # plain text; never hashed
+  fbp_field: fbp                        # plain text; never hashed
+  value_field: revenue
+  currency: USD
 ```
 
 ---
