@@ -14,7 +14,7 @@
 <a class="skip" href="#main">Skip to content</a>
 <header class="topbar">
   <span class="brand"><span class="logo">d</span>drt docs</span>
-  <span class="project">acme-analytics<br><span class="ver">drt 0.8.5</span></span>
+  <span class="project">acme-analytics<br><span class="ver">drt 1.4.1</span></span>
   <nav class="topnav">
     <a class="navbtn "
        href="../index.html">Overview</a>
@@ -108,10 +108,16 @@
   </div>
   <div class="kpi">
     <div class="kpi__label">Configuration</div>
-    <div>source: <code>bq_prod</code> &middot; mode: <code>upsert</code></div>
+    <div>sources: <code>bq_prod</code> &middot; mode: <code>upsert</code></div>
     <div class="font-mono">&rarr; postgres (public.orders)</div>
+    
+    
+    
+    
   </div>
 </div>
+
+
 
 <div class="tabs" role="tablist">
   <button class="tab-btn active" data-tab="yaml" role="tab" aria-selected="true">YAML</button>
@@ -164,7 +170,7 @@
 <span class="normal">35</span>
 <span class="normal">36</span>
 <span class="normal">37</span></pre></div></td><td class="code"><div><pre><span></span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">orders_to_pg</span>
-<span class="nt">description</span><span class="p">:</span><span class="w"> </span><span class="s">&quot;Sync</span><span class="nv"> </span><span class="s">orders,</span><span class="nv"> </span><span class="s">enriched</span><span class="nv"> </span><span class="s">via</span><span class="nv"> </span><span class="s">user</span><span class="nv"> </span><span class="s">+</span><span class="nv"> </span><span class="s">product</span><span class="nv"> </span><span class="s">lookups.&quot;</span>
+<span class="nt">description</span><span class="p">:</span><span class="w"> </span><span class="s">"Sync</span><span class="nv"> </span><span class="s">orders,</span><span class="nv"> </span><span class="s">enriched</span><span class="nv"> </span><span class="s">via</span><span class="nv"> </span><span class="s">user</span><span class="nv"> </span><span class="s">+</span><span class="nv"> </span><span class="s">product</span><span class="nv"> </span><span class="s">lookups."</span>
 <span class="nt">tags</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">core</span><span class="p p-Indicator">]</span>
 <span class="nt">model</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">|</span>
 <span class="w">  </span><span class="no">SELECT</span>
@@ -173,11 +179,11 @@
 <span class="w">    </span><span class="no">o.product_id,</span>
 <span class="w">    </span><span class="no">o.amount,</span>
 <span class="w">    </span><span class="no">CASE</span>
-<span class="w">      </span><span class="no">WHEN o.amount &gt;= 1000 THEN &#39;enterprise&#39;</span>
-<span class="w">      </span><span class="no">WHEN o.amount &gt;= 100  THEN &#39;pro&#39;</span>
-<span class="w">      </span><span class="no">ELSE &#39;starter&#39;</span>
+<span class="w">      </span><span class="no">WHEN o.amount &gt;= 1000 THEN 'enterprise'</span>
+<span class="w">      </span><span class="no">WHEN o.amount &gt;= 100  THEN 'pro'</span>
+<span class="w">      </span><span class="no">ELSE 'starter'</span>
 <span class="w">    </span><span class="no">END AS tier</span>
-<span class="w">  </span><span class="no">FROM {{ ref(&#39;orders&#39;) }} o</span>
+<span class="w">  </span><span class="no">FROM {{ ref('orders') }} o</span>
 <span class="w">  </span><span class="no">WHERE o.updated_at &gt; {{ watermark }}</span>
 <span class="nt">destination</span><span class="p">:</span>
 <span class="w">  </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">postgres</span>
@@ -209,7 +215,7 @@
 
 <div class="tab-panel" data-tab="lineage">
   <h2>Lineage</h2>
-  <div class="ego"><svg viewBox="0 0 890 252" width="890" height="252" role="img" aria-label="Lineage for orders_to_pg"><defs><marker id="ego-arr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0.6 L7.4,4 L0,7.4 Z" fill="var(--edge)"/></marker><marker id="ego-arr-lk" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0.6 L7.4,4 L0,7.4 Z" fill="var(--edge-lookup)"/></marker></defs><a href="../source/bq-prod.html"><rect x="10" y="16" width="230" height="54" rx="8" fill="var(--surface)" stroke="var(--line)"/><rect x="22" y="30" width="26" height="26" rx="7" fill="#4285f4"/><text x="35" y="47" font-size="10" font-weight="700" class="mono" fill="#ffffff" text-anchor="middle">BQ</text><text x="58" y="39" font-size="12.5" font-weight="600" class="mono" fill="var(--fg)">bq_prod</text><text x="58" y="56" font-size="10" letter-spacing="0.6" fill="var(--muted)">BIGQUERY</text></a><rect x="330" y="16" width="230" height="54" rx="8" fill="var(--surface)" stroke="var(--zone-drt-line)"/><rect x="330" y="16" width="3" height="54" rx="1.5" fill="var(--brand-600)"/><g transform="translate(343,30)"><path d="M0,1.5 a1.5,1.5 0 0 1 1.5,-1.5 h6 l4,4 v11 a1.5,1.5 0 0 1 -1.5,1.5 h-8.5 a1.5,1.5 0 0 1 -1.5,-1.5 z" fill="none" stroke="var(--brand-600)" stroke-width="1.4" stroke-linejoin="round"/><path d="M7.5,0 v4 h4" fill="none" stroke="var(--brand-600)" stroke-width="1.4" stroke-linejoin="round"/><path d="M3,9 h6 M3,12 h4" stroke="#a78bfa" stroke-width="1.2" stroke-linecap="round"/></g><text x="364" y="39" font-size="12.5" font-weight="600" class="mono" fill="var(--fg)">orders_to_pg</text><text x="364" y="56" font-size="10" letter-spacing="0.6" fill="var(--muted)">UPSERT</text><a href="../destination/dest-postgres-public-orders.html"><rect x="650" y="16" width="230" height="54" rx="8" fill="var(--surface)" stroke="var(--line)"/><rect x="662" y="30" width="26" height="26" rx="7" fill="#336791"/><text x="675" y="47" font-size="10" font-weight="700" class="mono" fill="#ffffff" text-anchor="middle">PG</text><text x="698" y="39" font-size="12.5" font-weight="600" class="mono" fill="var(--fg)">postgres (public.orders)</text><text x="698" y="56" font-size="10" letter-spacing="0.6" fill="var(--muted)">POSTGRES</text></a><g fill="none" stroke="var(--edge)" stroke-width="1.5" marker-end="url(#ego-arr)"><line x1="240" y1="43" x2="328" y2="43"/><line x1="560" y1="43" x2="648" y2="43"/></g><a href="../destination/dest-postgres-public-users.html"><rect x="10" y="100" width="230" height="54" rx="8" fill="var(--surface)" stroke="var(--line)"/><rect x="22" y="114" width="26" height="26" rx="7" fill="#336791"/><text x="35" y="131" font-size="10" font-weight="700" class="mono" fill="#ffffff" text-anchor="middle">PG</text><text x="58" y="123" font-size="12.5" font-weight="600" class="mono" fill="var(--fg)">postgres (public.users)</text><text x="58" y="140" font-size="10" letter-spacing="0.6" fill="var(--muted)">LOOKUP · VIA USERS_TO_PG</text></a><path d="M240,127 C310,127 360,90 360,74" fill="none" stroke="var(--edge-lookup)" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#ego-arr-lk)"/><circle cx="360" cy="70" r="2.5" fill="var(--edge-lookup)"/><a href="../destination/dest-postgres-public-products.html"><rect x="10" y="184" width="230" height="54" rx="8" fill="var(--surface)" stroke="var(--line)"/><rect x="22" y="198" width="26" height="26" rx="7" fill="#336791"/><text x="35" y="215" font-size="10" font-weight="700" class="mono" fill="#ffffff" text-anchor="middle">PG</text><text x="58" y="207" font-size="12.5" font-weight="600" class="mono" fill="var(--fg)">postgres (public.produc…</text><text x="58" y="224" font-size="10" letter-spacing="0.6" fill="var(--muted)">LOOKUP · VIA PRODUCTS_TO_PG</text></a><path d="M240,211 C310,211 404,174 404,74" fill="none" stroke="var(--edge-lookup)" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#ego-arr-lk)"/><circle cx="404" cy="70" r="2.5" fill="var(--edge-lookup)"/></svg></div>
+  <div class="ego"><svg viewBox="0 0 890 252" width="890" height="252" role="img" aria-label="Lineage for orders_to_pg"><defs><marker id="ego-arr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0.6 L7.4,4 L0,7.4 Z" fill="var(--edge)"/></marker><marker id="ego-arr-lk" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0.6 L7.4,4 L0,7.4 Z" fill="var(--edge-lookup)"/></marker></defs><a href="../source/bq-prod.html"><rect x="10" y="16" width="230" height="54" rx="8" fill="var(--surface)" stroke="var(--line)"/><rect x="22" y="30" width="26" height="26" rx="7" fill="#4285f4"/><text x="35" y="47" font-size="10" font-weight="700" class="mono" fill="#ffffff" text-anchor="middle">BQ</text><text x="58" y="39" font-size="12.5" font-weight="600" class="mono" fill="var(--fg)">bq_prod</text><text x="58" y="56" font-size="10" letter-spacing="0.6" fill="var(--muted)">BIGQUERY</text></a><path d="M240,43 C310,43 260,43 328,43" fill="none" stroke="var(--edge)" stroke-width="1.5" marker-end="url(#ego-arr)"/><rect x="330" y="16" width="230" height="54" rx="8" fill="var(--surface)" stroke="var(--zone-drt-line)"/><rect x="330" y="16" width="3" height="54" rx="1.5" fill="var(--brand-600)"/><g transform="translate(343,30)"><path d="M0,1.5 a1.5,1.5 0 0 1 1.5,-1.5 h6 l4,4 v11 a1.5,1.5 0 0 1 -1.5,1.5 h-8.5 a1.5,1.5 0 0 1 -1.5,-1.5 z" fill="none" stroke="var(--brand-600)" stroke-width="1.4" stroke-linejoin="round"/><path d="M7.5,0 v4 h4" fill="none" stroke="var(--brand-600)" stroke-width="1.4" stroke-linejoin="round"/><path d="M3,9 h6 M3,12 h4" stroke="#a78bfa" stroke-width="1.2" stroke-linecap="round"/></g><text x="364" y="39" font-size="12.5" font-weight="600" class="mono" fill="var(--fg)">orders_to_pg</text><text x="364" y="56" font-size="10" letter-spacing="0.6" fill="var(--muted)">UPSERT</text><a href="../destination/dest-postgres-public-orders.html"><rect x="650" y="16" width="230" height="54" rx="8" fill="var(--surface)" stroke="var(--line)"/><rect x="662" y="30" width="26" height="26" rx="7" fill="#336791"/><text x="675" y="47" font-size="10" font-weight="700" class="mono" fill="#ffffff" text-anchor="middle">PG</text><text x="698" y="39" font-size="12.5" font-weight="600" class="mono" fill="var(--fg)">postgres (public.orders)</text><text x="698" y="56" font-size="10" letter-spacing="0.6" fill="var(--muted)">POSTGRES</text></a><line x1="560" y1="43" x2="648" y2="43" fill="none" stroke="var(--edge)" stroke-width="1.5" marker-end="url(#ego-arr)"/><a href="../destination/dest-postgres-public-users.html"><rect x="10" y="100" width="230" height="54" rx="8" fill="var(--surface)" stroke="var(--line)"/><rect x="22" y="114" width="26" height="26" rx="7" fill="#336791"/><text x="35" y="131" font-size="10" font-weight="700" class="mono" fill="#ffffff" text-anchor="middle">PG</text><text x="58" y="123" font-size="12.5" font-weight="600" class="mono" fill="var(--fg)">postgres (public.users)</text><text x="58" y="140" font-size="10" letter-spacing="0.6" fill="var(--muted)">LOOKUP · VIA USERS_TO_PG</text></a><path d="M240,127 C310,127 360,90 360,74" fill="none" stroke="var(--edge-lookup)" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#ego-arr-lk)"/><circle cx="360" cy="70" r="2.5" fill="var(--edge-lookup)"/><a href="../destination/dest-postgres-public-products.html"><rect x="10" y="184" width="230" height="54" rx="8" fill="var(--surface)" stroke="var(--line)"/><rect x="22" y="198" width="26" height="26" rx="7" fill="#336791"/><text x="35" y="215" font-size="10" font-weight="700" class="mono" fill="#ffffff" text-anchor="middle">PG</text><text x="58" y="207" font-size="12.5" font-weight="600" class="mono" fill="var(--fg)">postgres (public.produc…</text><text x="58" y="224" font-size="10" letter-spacing="0.6" fill="var(--muted)">LOOKUP · VIA PRODUCTS_TO_PG</text></a><path d="M240,211 C310,211 404,174 404,74" fill="none" stroke="var(--edge-lookup)" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#ego-arr-lk)"/><circle cx="404" cy="70" r="2.5" fill="var(--edge-lookup)"/></svg></div>
   <p class="lede" style="font-size:12.5px;margin-top:10px">
     Reads <a href="../source/bq-prod.html">bq_prod</a> + <a href="../destination/dest-postgres-public-users.html">postgres (public.users)</a> (lookup) + <a href="../destination/dest-postgres-public-products.html">postgres (public.products)</a> (lookup) &middot;
     writes <a href="../destination/dest-postgres-public-orders.html">postgres (public.orders)</a>.
@@ -217,6 +223,10 @@
 </div>
 
 <div class="tab-panel" data-tab="state">
+  
+  <h2>Planning</h2>
+  <p class="plan-coverage"><strong>drt plan:</strong> <code>available</code> &middot; Managed-table CREATE/ALTER statements are previewed without execution.</p>
+  
   <h2>State</h2>
   
   <table>
@@ -227,10 +237,11 @@
     <tr><td>last_error</td><td class="font-mono">—</td></tr>
   </table>
   
+  
 </div>
 
     
-    <div class="footer">drt docs · static · drt 0.8.5 · manifest schema v2</div>
+    <div class="footer">drt docs · static · drt 1.4.1 · manifest schema v8</div>
   </main>
 </div>
 <script type="application/json"
